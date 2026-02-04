@@ -1,19 +1,146 @@
-from flask import Flask, render_template, request, redirect, url_for
-from flask_mysqldb import MySQL
+from flask import Flask, render_template, request, redirect, url_for, g
+import os
+import sqlite3
+import pymysql
 
 app = Flask(__name__)
 
-# ---------------- MYSQL CONFIG ----------------
-# MySQL is running on HOST machine (NOT in Docker)
+# ---------------- DB CONFIG ----------------
+# Use SQLite by default (no MySQL needed). Set USE_MYSQL=1 and run MySQL to use MySQL.
+app.config['USE_MYSQL'] = os.environ.get('USE_MYSQL', '').strip() == '1'
 app.config['MYSQL_HOST'] = '127.0.0.1'
 app.config['MYSQL_USER'] = 'root'
 app.config['MYSQL_PASSWORD'] = 'root123'
 app.config['MYSQL_DB'] = 'student_mgmt_final'
 app.config['MYSQL_PORT'] = 3306
-app.config['MYSQL_UNIX_SOCKET'] = None
+app.config['SQLITE_PATH'] = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'student_mgmt.db')
 
 
-mysql = MySQL(app)
+class _SqliteCursorWrapper:
+    """Cursor that accepts %s placeholders (MySQL style) and converts to ? for SQLite."""
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, sql, args=None):
+        if args is None:
+            args = ()
+        sql = sql.replace('%s', '?')
+        return self._cursor.execute(sql, args)
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    def close(self):
+        return self._cursor.close()
+
+
+class _SqliteConnectionWrapper:
+    """SQLite connection that exposes MySQL-style cursor (with %s -> ?)."""
+    def __init__(self, conn):
+        self._conn = conn
+
+    def cursor(self):
+        return _SqliteCursorWrapper(self._conn.cursor())
+
+    def commit(self):
+        return self._conn.commit()
+
+    def close(self):
+        return self._conn.close()
+
+
+def _init_sqlite_schema(conn):
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS students (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            course TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS attendance (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER NOT NULL,
+            subject TEXT NOT NULL,
+            status TEXT NOT NULL,
+            FOREIGN KEY (student_id) REFERENCES students(id)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS marks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            student_id INTEGER NOT NULL,
+            subject TEXT NOT NULL,
+            marks INTEGER NOT NULL,
+            grade TEXT NOT NULL,
+            FOREIGN KEY (student_id) REFERENCES students(id)
+        )
+    """)
+    conn.commit()
+    cur.close()
+
+
+def get_db():
+    """Get request-scoped DB connection. Uses SQLite by default; MySQL if USE_MYSQL=1 and reachable."""
+    if 'db' not in g:
+        if app.config['USE_MYSQL']:
+            try:
+                g.db = pymysql.connect(
+                    host=app.config['MYSQL_HOST'],
+                    user=app.config['MYSQL_USER'],
+                    password=app.config['MYSQL_PASSWORD'],
+                    database=app.config['MYSQL_DB'],
+                    port=app.config['MYSQL_PORT'],
+                )
+                g.use_sqlite = False
+            except pymysql.err.OperationalError:
+                g.db = None
+                raise
+        else:
+            conn = sqlite3.connect(app.config['SQLITE_PATH'])
+            _init_sqlite_schema(conn)
+            g.db = _SqliteConnectionWrapper(conn)
+            g.use_sqlite = True
+    return g.db
+
+
+@app.errorhandler(pymysql.err.OperationalError)
+def handle_db_error(e):
+    """Show friendly message when MySQL is not running."""
+    return (
+        "<h1>Database unavailable</h1>"
+        "<p>MySQL is not running or not reachable at {}:{}. "
+        "Start MySQL and ensure database <code>{}</code> exists, "
+        "or run without USE_MYSQL=1 to use SQLite instead.</p>".format(
+            app.config['MYSQL_HOST'],
+            app.config['MYSQL_PORT'],
+            app.config['MYSQL_DB'],
+        ),
+        503,
+        {"Content-Type": "text/html; charset=utf-8"},
+    )
+
+
+@app.teardown_appcontext
+def close_db(exception=None):
+    db = g.pop('db', None)
+    if db is not None:
+        db.close()
+
+
+class _MySQLCompat:
+    """Compatibility wrapper so existing code can use mysql.connection like Flask-MySQLdb."""
+    @property
+    def connection(self):
+        return get_db()
+
+
+mysql = _MySQLCompat()
 
 # ---------------- SUBJECTS ----------------
 SUBJECTS = ["DevOps", "Full Stack", "Deep Learning"]

@@ -1,0 +1,8 @@
+# SQLite DB (local dev)
+student_mgmt.db
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.env
+*.egg-info/
